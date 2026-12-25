@@ -1,23 +1,8 @@
 {
   "progress": {
-    "client_members.csv": 48,
+    "client_members.csv": 47,
     "client_members_riya.csv": 60
   },
-  "cooldowns": {
-    "session_917680921078.session": 1798184398.8852415,
-    "session_919894322146.session": 1798185258.393872,
-    "session_972504574732.session": 1798183970.7781734,
-    "session_972504574979.session": 1798185714.764902,
-    "session_528117832763.session": 1798184595.8577564,
-    "session_918688341121.session": 1798185724.7657716,
-    "session_919465208653.session": 1798185263.5884037,
-    "session_972504689373.session": 1798185719.503637,
-    "session_918956008036.session": 1798183843.8961732,
-    "session_916281046701.session": 1798184083.8824396,
-    "session_918629955461.session": 1798183838.7281463,
-    "session_972504574962.session": 1798185709.9375775,
-    "session_919307907780.session": 1798185700.1138048,
-    "session_972503406480.session": 1798185704.9508789
-  },
+  "cooldowns": {},
   "proxies": {}
 }
