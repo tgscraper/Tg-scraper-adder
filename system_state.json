@@ -1,13 +1,14 @@
 {
   "progress": {
-    "client_members.csv": 52,
+    "client_members.csv": 54,
     "client_members_riya.csv": 60
   },
   "cooldowns": {
     "session_916281046701.session": 1798179408.8612309,
     "session_918688341121.session": 1798179455.5979285,
     "session_919894322146.session": 1798179544.8742204,
-    "session_972504574732.session": 1798179550.4622066
+    "session_972504574732.session": 1798179550.4622066,
+    "session_528117832763.session": 1798179636.332128
   },
   "proxies": {}
 }
