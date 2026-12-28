@@ -20,7 +20,8 @@ from telethon.errors import (
 from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
 from telethon.tl.types import (
-    UserStatusOnline, UserStatusRecently, UserStatusLastWeek, UserStatusLastMonth
+    UserStatusOnline, UserStatusRecently, UserStatusLastWeek, UserStatusLastMonth,
+    InputPeerUser
 )
 
 # ================= CONFIGURATION =================
@@ -224,6 +225,14 @@ def parse_proxy(proxy_str):
         return (ptype, host, port, True, user, pwd)
     except Exception:
         return None
+
+def clean_username(raw):
+    if not raw:
+        return None
+    u = str(raw).strip()
+    u = u.replace("https://t.me/", "").replace("http://t.me/", "").lstrip("@").strip()
+    u = re.sub(r"[^a-zA-Z0-9_]", "", u)
+    return u if len(u) >= 4 else None
 
 def get_client(session_filename):
     path = os.path.join(SESSIONS_DIR, session_filename)
@@ -459,10 +468,32 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
                     continue
 
                 try:
-                    if user["username"]:
-                        peer = await client.get_input_entity(user["username"])
-                    else:
+                    peer = None
+                    uname = clean_username(user.get("username", ""))
+
+                    # 1. Pehle clean username se try karo
+                    if uname:
+                        try:
+                            peer = await client.get_input_entity(uname)
+                        except ValueError:
+                            peer = None
+
+                    # 2. Agar username expire/invalid ho, to access_hash / user_id se fallback try karo
+                    if not peer and user.get("user_id") and user.get("access_hash"):
+                        try:
+                            ah = int(user["access_hash"])
+                            if ah != 0:
+                                peer = InputPeerUser(int(user["user_id"]), ah)
+                        except Exception:
+                            peer = None
+
+                    if not peer and user.get("user_id"):
                         peer = await client.get_input_entity(int(user["user_id"]))
+
+                    if not peer:
+                        runtime["skipped"] += 1
+                        add_log(f"⚠️ Skip {user.get('name', uname)}: Username expired/not found")
+                        continue
 
                     await client(InviteToChannelRequest(target_entity, [peer]))
                     runtime["added"] += 1
