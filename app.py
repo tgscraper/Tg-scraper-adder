@@ -538,8 +538,18 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
                     runtime["skipped"] += 1
                     await asyncio.sleep(1)
                 except Exception as e:
+                    err_name = type(e).__name__
+                    err_msg = str(e)
+                    if "FrozenMethodInvalidError" in err_name or "frozen" in err_msg.lower():
+                        runtime["session_health"][s] = "🧊 Frozen (Restricted)"
+                        add_log(f"🧊 [{s}] Account FROZEN hai! 24h cooldown set, next session par switch...")
+                        state["cooldowns"][s] = time.time() + (24 * 3600)
+                        save_state(state, sync_gh=True)
+                        idx -= 1
+                        state["progress"][csv_name] = idx
+                        break
                     runtime["skipped"] += 1
-                    add_log(f"⚠️ Skip {user['name']}: {type(e).__name__}: {str(e)[:120]}")
+                    add_log(f"⚠️ Skip {user['name']}: {err_name}: {err_msg[:120]}")
                     await asyncio.sleep(1)
 
         except Exception as e:
