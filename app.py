@@ -18,7 +18,9 @@ from telethon.errors import (
     UserAlreadyParticipantError
 )
 from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest
-from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
+from telethon.tl.functions.messages import (
+    ImportChatInviteRequest, CheckChatInviteRequest, AddChatUserRequest
+)
 from telethon.tl.types import (
     UserStatusOnline, UserStatusRecently, UserStatusLastWeek, UserStatusLastMonth,
     InputPeerUser
@@ -495,7 +497,12 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
                         add_log(f"⚠️ Skip {user.get('name', uname)}: Username expired/not found")
                         continue
 
-                    await client(InviteToChannelRequest(target_entity, [peer]))
+                    # Basic Group vs Supergroup/Channel dono handle karo
+                    if getattr(target_entity, "megagroup", False) or getattr(target_entity, "broadcast", False):
+                        await client(InviteToChannelRequest(target_entity, [peer]))
+                    else:
+                        await client(AddChatUserRequest(target_entity.id, peer, fwd_limit=10))
+
                     runtime["added"] += 1
                     added_per_session[s] = added_per_session.get(s, 0) + 1
                     existing_ids.add(str(user["user_id"]))
