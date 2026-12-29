@@ -1,6 +1,6 @@
 {
   "progress": {
-    "client_members.csv": 30,
+    "client_members.csv": 31,
     "client_members_riya.csv": 60,
     "client_members_cross_promo.csv": 4,
     "client_members_gc_advertising.csv": 101,
@@ -20,7 +20,7 @@
     "session_972503406480.session": 1798510719.219691,
     "session_972504574962.session": 1798510724.1288848,
     "session_918629955461.session": 1798510729.3294578,
-    "session_918956008036.session": 1798510734.7345612
+    "session_918956008036.session": 1798557260.6511855
   },
   "proxies": {}
 }
