@@ -10,7 +10,7 @@ import asyncio
 import threading
 import requests
 from functools import wraps
-from flask import Flask, request, render_template_string, redirect, url_for, session, send_file
+from flask import Flask, request, render_template_string, redirect, url_for, session, send_file, jsonify
 from telethon import TelegramClient
 from telethon.errors import (
     PeerFloodError, UserPrivacyRestrictedError, UserNotMutualContactError,
@@ -49,6 +49,7 @@ app = Flask(__name__)
 app.secret_key = SECRET_KEY
 state_lock = threading.Lock()
 gh_lock = threading.Lock()
+last_gh_sync = 0
 
 runtime = {
     "running": False,
@@ -195,12 +196,17 @@ def load_state():
             pass
     return {"progress": {}, "cooldowns": {}, "proxies": {}}
 
-def save_state(st, sync_gh=False):
+def save_state(st, sync_gh=False, force_gh=False):
+    global last_gh_sync
     with state_lock:
         with open(STATE_FILE, "w") as f:
             json.dump(st, f, indent=2)
     if sync_gh and gh_enabled():
-        threading.Thread(target=gh_push_file, args=(STATE_FILE, STATE_FILE), daemon=True).start()
+        now = time.time()
+        # Rate-limit safe: min 20s gap unless force_gh=True
+        if force_gh or (now - last_gh_sync > 20):
+            last_gh_sync = now
+            threading.Thread(target=gh_push_file, args=(STATE_FILE, STATE_FILE), daemon=True).start()
 
 # Startup par GitHub se files restore karo
 gh_pull_all()
@@ -260,11 +266,12 @@ async def resolve_and_join(client, group_input):
         if group_input.lstrip("-").isdigit():
             group_input = int(group_input)
         entity = await client.get_entity(group_input)
-        try:
-            await client(JoinChannelRequest(entity))
-            await asyncio.sleep(3)
-        except Exception:
-            pass
+        if isinstance(entity, Channel):
+            try:
+                await client(JoinChannelRequest(entity))
+                await asyncio.sleep(3)
+            except Exception:
+                pass
         return entity
 
 def login_required(f):
@@ -291,7 +298,11 @@ async def task_check_health():
             else:
                 runtime["session_health"][s] = "🔴 Expired / Unauthorized"
         except Exception as e:
-            runtime["session_health"][s] = f"⚠️ Error: {str(e)[:25]}"
+            err_msg = str(e)
+            if "proxy" in err_msg.lower() or "connection" in err_msg.lower():
+                runtime["session_health"][s] = "🌐 Proxy/Conn Error"
+            else:
+                runtime["session_health"][s] = f"⚠️ Error: {err_msg[:25]}"
         finally:
             await client.disconnect()
     runtime["running"] = False
@@ -323,65 +334,85 @@ async def task_warmup():
     runtime["running"] = False
     add_log("🏁 Warmup complete!")
 
-async def task_scrape(session_file, source_group, mode, status_filter, only_username, only_photo, csv_name):
-    client = get_client(session_file)
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            add_log(f"❌ {session_file} authorized nahi hai!")
-            return
-
-        entity = await resolve_and_join(client, source_group)
-        users_dict = {}
-
-        if mode == "members":
-            add_log(f"📥 Group members fetch ho rahe hain: {source_group}")
-            participants = await client.get_participants(entity, aggressive=False)
-            for u in participants:
-                users_dict[u.id] = u
-        else:
-            add_log("💬 Messages/Comments se active users nikal rahe hain (last 500 msgs)...")
-            async for msg in client.iter_messages(entity, limit=500):
-                if msg.sender and hasattr(msg.sender, "id"):
-                    users_dict[msg.sender.id] = msg.sender
-
-        saved_count = 0
-        csv_path = os.path.join(CSV_DIR, csv_name)
-        with open(csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(["user_id", "access_hash", "username", "name"])
-
-            for uid, u in users_dict.items():
-                if getattr(u, "bot", False) or getattr(u, "deleted", False):
-                    continue
-                if only_username and not getattr(u, "username", None):
-                    continue
-                if only_photo and not getattr(u, "photo", None):
-                    continue
-
-                st = getattr(u, "status", None)
-                if status_filter == "online_recent" and not isinstance(st, (UserStatusOnline, UserStatusRecently)):
-                    continue
-                elif status_filter == "last_week" and not isinstance(st, (UserStatusOnline, UserStatusRecently, UserStatusLastWeek)):
-                    continue
-                elif status_filter == "last_month" and not isinstance(st, (UserStatusOnline, UserStatusRecently, UserStatusLastWeek, UserStatusLastMonth)):
-                    continue
-
-                uname = getattr(u, "username", "") or ""
-                name = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
-                writer.writerow([u.id, getattr(u, "access_hash", 0), uname, name])
-                saved_count += 1
-
-        state["progress"][csv_name] = 0
-        save_state(state, sync_gh=True)
-        if gh_enabled():
-            threading.Thread(target=gh_push_file, args=(csv_path, f"{CSV_DIR}/{csv_name}"), daemon=True).start()
-        add_log(f"✅ Scraping Done! {saved_count} users '{csv_name}' me save (+ GitHub backup)!")
-    except Exception as e:
-        add_log(f"❌ Scrape Error: {str(e)}")
-    finally:
+async def task_scrape(source_group, mode, status_filter, only_username, only_photo, csv_name):
+    sessions = get_sessions()
+    if not sessions:
+        add_log("❌ Koi session available nahi hai!")
         runtime["running"] = False
-        await client.disconnect()
+        return
+
+    scraped_ok = False
+    for session_file in sessions:
+        if not runtime["running"]:
+            break
+        if time.time() < state["cooldowns"].get(session_file, 0):
+            continue
+
+        client = get_client(session_file)
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                add_log(f"⚠️ [{session_file}] Unauthorized, next session try ho raha hai...")
+                runtime["session_health"][session_file] = "🔴 Expired / Unauthorized"
+                continue
+
+            add_log(f"🔍 [{session_file}] se scraping start: {source_group}")
+            entity = await resolve_and_join(client, source_group)
+            users_dict = {}
+
+            if mode == "members":
+                add_log(f"📥 Group members fetch ho rahe hain: {source_group}")
+                participants = await client.get_participants(entity, aggressive=False)
+                for u in participants:
+                    users_dict[u.id] = u
+            else:
+                add_log("💬 Messages/Comments se active users nikal rahe hain (last 500 msgs)...")
+                async for msg in client.iter_messages(entity, limit=500):
+                    if msg.sender and hasattr(msg.sender, "id"):
+                        users_dict[msg.sender.id] = msg.sender
+
+            saved_count = 0
+            csv_path = os.path.join(CSV_DIR, csv_name)
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(["user_id", "access_hash", "username", "name"])
+
+                for uid, u in users_dict.items():
+                    if getattr(u, "bot", False) or getattr(u, "deleted", False):
+                        continue
+                    if only_username and not getattr(u, "username", None):
+                        continue
+                    if only_photo and not getattr(u, "photo", None):
+                        continue
+
+                    st = getattr(u, "status", None)
+                    if status_filter == "online_recent" and not isinstance(st, (UserStatusOnline, UserStatusRecently)):
+                        continue
+                    elif status_filter == "last_week" and not isinstance(st, (UserStatusOnline, UserStatusRecently, UserStatusLastWeek)):
+                        continue
+                    elif status_filter == "last_month" and not isinstance(st, (UserStatusOnline, UserStatusRecently, UserStatusLastWeek, UserStatusLastMonth)):
+                        continue
+
+                    uname = clean_username(getattr(u, "username", "") or "") or ""
+                    name = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
+                    writer.writerow([u.id, getattr(u, "access_hash", 0), uname, name])
+                    saved_count += 1
+
+            state["progress"][csv_name] = 0
+            save_state(state, sync_gh=True, force_gh=True)
+            if gh_enabled():
+                threading.Thread(target=gh_push_file, args=(csv_path, f"{CSV_DIR}/{csv_name}"), daemon=True).start()
+            add_log(f"✅ Scraping Done! {saved_count} users '{csv_name}' me save (+ GitHub backup)!")
+            scraped_ok = True
+            break
+        except Exception as e:
+            add_log(f"⚠️ [{session_file}] Scrape fail: {type(e).__name__}: {str(e)[:60]}")
+        finally:
+            await client.disconnect()
+
+    if not scraped_ok and runtime["running"]:
+        add_log("❌ Saare sessions se scrape try fail ho gaya! Group link ya accounts check karein.")
+    runtime["running"] = False
 
 async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max_delay, cooldown_hours, skip_existing, auto_resume):
     sessions = get_sessions()
@@ -439,11 +470,20 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
         acc_idx += 1
 
         client = get_client(s)
-        await client.connect()
+        try:
+            await client.connect()
+        except Exception as e:
+            add_log(f"🌐 [{s}] Connect/Proxy error: {str(e)[:40]} — 10m skip")
+            runtime["session_health"][s] = "🌐 Proxy/Conn Error"
+            state["cooldowns"][s] = time.time() + 600
+            save_state(state, sync_gh=True)
+            continue
+
         if not await client.is_user_authorized():
             add_log(f"⚠️ [{s}] Unauthorized, 24h skip...")
+            runtime["session_health"][s] = "🔴 Expired / Unauthorized"
             state["cooldowns"][s] = time.time() + (24 * 3600)
-            save_state(state, sync_gh=True)
+            save_state(state, sync_gh=True, force_gh=True)
             await client.disconnect()
             continue
 
@@ -463,7 +503,7 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
                 user = members[idx]
                 idx += 1
                 state["progress"][csv_name] = idx
-                save_state(state, sync_gh=(idx % 5 == 0))
+                save_state(state, sync_gh=(idx % 15 == 0))
 
                 if skip_existing and str(user["user_id"]) in existing_ids:
                     runtime["skipped"] += 1
@@ -515,7 +555,7 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
 
                     if added_per_session[s] >= limit_per_acc:
                         state["cooldowns"][s] = time.time() + (cooldown_hours * 3600)
-                        save_state(state, sync_gh=True)
+                        save_state(state, sync_gh=True, force_gh=True)
                         add_log(f"💤 [{s}] Limit ({limit_per_acc}) poori! {cooldown_hours}h cooldown set.")
 
                     await asyncio.sleep(wait_t)
@@ -523,19 +563,20 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
                 except PeerFloodError:
                     add_log(f"🛑 [{s}] PeerFloodError! {cooldown_hours}h cooldown set.")
                     state["cooldowns"][s] = time.time() + (cooldown_hours * 3600)
-                    save_state(state, sync_gh=True)
+                    save_state(state, sync_gh=True, force_gh=True)
                     idx -= 1
                     state["progress"][csv_name] = idx
                     break
                 except FloodWaitError as e:
                     add_log(f"⏳ [{s}] FloodWait {e.seconds}s! Cooldown set.")
                     state["cooldowns"][s] = time.time() + max(e.seconds, cooldown_hours * 3600)
-                    save_state(state, sync_gh=True)
+                    save_state(state, sync_gh=True, force_gh=True)
                     idx -= 1
                     state["progress"][csv_name] = idx
                     break
-                except (UserPrivacyRestrictedError, UserNotMutualContactError, UserChannelsTooMuchError):
+                except (UserPrivacyRestrictedError, UserNotMutualContactError, UserChannelsTooMuchError) as pe:
                     runtime["skipped"] += 1
+                    add_log(f"🔒 Skip {user['name']}: {type(pe).__name__}")
                     await asyncio.sleep(1)
                 except Exception as e:
                     err_name = type(e).__name__
@@ -544,7 +585,7 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
                         runtime["session_health"][s] = "🧊 Frozen (Restricted)"
                         add_log(f"🧊 [{s}] Account FROZEN hai! 24h cooldown set, next session par switch...")
                         state["cooldowns"][s] = time.time() + (24 * 3600)
-                        save_state(state, sync_gh=True)
+                        save_state(state, sync_gh=True, force_gh=True)
                         idx -= 1
                         state["progress"][csv_name] = idx
                         break
@@ -553,11 +594,11 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
                     await asyncio.sleep(1)
 
         except Exception as e:
-            add_log(f"❌ [{s}] Group error: {str(e)[:45]}")
+            add_log(f"❌ [{s}] Group error: {str(e)[:60]}")
         finally:
             await client.disconnect()
 
-    save_state(state, sync_gh=True)
+    save_state(state, sync_gh=True, force_gh=True)
     runtime["running"] = False
     add_log(f"🏁 Task Complete! Added: {runtime['added']} | Skipped: {runtime['skipped']}")
 
@@ -603,16 +644,15 @@ DASHBOARD_HTML = """
         .sess-item { display: flex; justify-content: space-between; align-items: center; background: #222; padding: 7px 10px; border-radius: 5px; margin: 4px 0; font-size: 13px; }
         label { font-size: 13px; color: #bbb; display: block; margin-top: 4px; }
     </style>
-    {% if running %}<meta http-equiv="refresh" content="5">{% endif %}
 </head>
 <body>
     <h2>⚡ TG Automation Pro</h2>
     <div style="margin-bottom:8px;">
         <span class="badge">📱 Accounts: {{ sessions|length }}</span>
-        <span class="badge">✅ Added: {{ added }}</span>
-        <span class="badge">⏭️ Skipped: {{ skipped }}</span>
+        <span class="badge" id="stat-added">✅ Added: {{ added }}</span>
+        <span class="badge" id="stat-skipped">⏭️ Skipped: {{ skipped }}</span>
         <span class="badge">☁️ GitHub: {{ "ON" if gh_on else "OFF" }}</span>
-        {% if running %}<span class="badge" style="background:#005533; color:#00ff88;">🟢 Running...</span>{% endif %}
+        <span class="badge" id="stat-running" style="background:#005533; color:#00ff88; display:{{ 'inline-block' if running else 'none' }};">🟢 Running...</span>
     </div>
 
     <div class="card">
@@ -731,9 +771,25 @@ DASHBOARD_HTML = """
 
     <div class="card">
         <h3>📜 Live Logs</h3>
-        <div class="logs">{% for l in logs %}<div>{{ l }}</div>{% endfor %}</div>
-        <form action="/" method="get"><button type="submit" class="sec" style="margin-top:6px;">Refresh Logs</button></form>
+        <div class="logs" id="log-box">{% for l in logs %}<div>{{ l }}</div>{% endfor %}</div>
+        <button type="button" class="sec" style="margin-top:6px;" onclick="fetchStatus()">Refresh Logs Now</button>
     </div>
+
+    <script>
+        function fetchStatus() {
+            fetch('/api/status')
+                .then(r => r.json())
+                .then(data => {
+                    document.getElementById('stat-added').innerText = '✅ Added: ' + data.added;
+                    document.getElementById('stat-skipped').innerText = '⏭️ Skipped: ' + data.skipped;
+                    document.getElementById('stat-running').style.display = data.running ? 'inline-block' : 'none';
+                    const box = document.getElementById('log-box');
+                    box.innerHTML = data.logs.map(l => '<div>' + l.replace(/</g, '&lt;') + '</div>').join('');
+                })
+                .catch(() => {});
+        }
+        setInterval(fetchStatus, 4000);
+    </script>
 </body>
 </html>
 """
@@ -741,6 +797,16 @@ DASHBOARD_HTML = """
 @app.route("/ping")
 def ping():
     return "OK", 200
+
+@app.route("/api/status")
+@login_required
+def api_status():
+    return jsonify({
+        "running": runtime["running"],
+        "added": runtime["added"],
+        "skipped": runtime["skipped"],
+        "logs": runtime["logs"][::-1]
+    })
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -898,7 +964,7 @@ def save_proxy():
     px = request.form.get("proxy").strip()
     if s:
         state["proxies"][s] = px
-        save_state(state, sync_gh=True)
+        save_state(state, sync_gh=True, force_gh=True)
         add_log(f"🌐 Proxy updated for {s}")
     return redirect(url_for("index"))
 
@@ -923,16 +989,11 @@ def warmup():
 def scrape():
     if runtime["running"]:
         return redirect(url_for("index"))
-    sessions = get_sessions()
-    if not sessions:
-        add_log("❌ Pehle kam se kam ek session add karein!")
-        return redirect(url_for("index"))
     csv_name = os.path.basename(request.form.get("csv_name").strip())
     if not csv_name.endswith(".csv"):
         csv_name += ".csv"
     runtime["running"] = True
     run_async(task_scrape(
-        sessions[0],
         request.form.get("source_group").strip(),
         request.form.get("mode"),
         request.form.get("status_filter"),
@@ -973,7 +1034,7 @@ def stop():
 def reset_cooldown(name):
     base = os.path.basename(name)
     state["cooldowns"].pop(base, None)
-    save_state(state, sync_gh=True)
+    save_state(state, sync_gh=True, force_gh=True)
     add_log(f"↺ Cooldown cleared for {base}")
     return redirect(url_for("index"))
 
@@ -981,7 +1042,7 @@ def reset_cooldown(name):
 @login_required
 def reset_all_cooldowns():
     state["cooldowns"] = {}
-    save_state(state, sync_gh=True)
+    save_state(state, sync_gh=True, force_gh=True)
     add_log("↺ Saare accounts ka cooldown reset kar diya gaya!")
     return redirect(url_for("index"))
 
@@ -994,7 +1055,7 @@ def csv_action():
         return send_file(os.path.join(CSV_DIR, c), as_attachment=True)
     elif act == "reset" and c:
         state["progress"][c] = 0
-        save_state(state, sync_gh=True)
+        save_state(state, sync_gh=True, force_gh=True)
         add_log(f"🔄 {c} ka resume counter 0 par reset kar diya gaya.")
     return redirect(url_for("index"))
 
