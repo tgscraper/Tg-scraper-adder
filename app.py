@@ -23,7 +23,7 @@ from telethon.tl.functions.messages import (
 )
 from telethon.tl.types import (
     UserStatusOnline, UserStatusRecently, UserStatusLastWeek, UserStatusLastMonth,
-    InputPeerUser
+    InputPeerUser, Chat, Channel
 )
 
 # ================= CONFIGURATION =================
@@ -497,11 +497,13 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
                         add_log(f"⚠️ Skip {user.get('name', uname)}: Username expired/not found")
                         continue
 
-                    # Basic Group vs Supergroup/Channel dono handle karo
-                    if getattr(target_entity, "megagroup", False) or getattr(target_entity, "broadcast", False):
+                    # Class type check: Channel/Supergroup vs Basic Group
+                    if isinstance(target_entity, Channel):
                         await client(InviteToChannelRequest(target_entity, [peer]))
-                    else:
+                    elif isinstance(target_entity, Chat):
                         await client(AddChatUserRequest(target_entity.id, peer, fwd_limit=10))
+                    else:
+                        await client(InviteToChannelRequest(target_entity, [peer]))
 
                     runtime["added"] += 1
                     added_per_session[s] = added_per_session.get(s, 0) + 1
@@ -537,7 +539,7 @@ async def task_add_members(target_group, csv_name, limit_per_acc, min_delay, max
                     await asyncio.sleep(1)
                 except Exception as e:
                     runtime["skipped"] += 1
-                    add_log(f"⚠️ Skip {user['name']}: {str(e)[:40]}")
+                    add_log(f"⚠️ Skip {user['name']}: {type(e).__name__}: {str(e)[:120]}")
                     await asyncio.sleep(1)
 
         except Exception as e:
