@@ -6,6 +6,8 @@
     "client_members_gc_advertising.csv": 101,
     "client_membersforscrapergroup.csv": 0
   },
-  "cooldowns": {},
+  "cooldowns": {
+    "session_528117832763.session": 1798596345.1402352
+  },
   "proxies": {}
 }
